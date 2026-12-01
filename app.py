@@ -35,14 +35,13 @@ MODEL_URI = (
 client = None
 
 if YANDEX_API_KEY and YANDEX_FOLDER_ID:
-   
-client = OpenAI(
-    api_key=YANDEX_API_KEY,
-    base_url="https://ai.api.cloud.yandex.net/v1",
-    project=YANDEX_FOLDER_ID,
-    timeout=3.2,
-    max_retries=0
-)
+    client = OpenAI(
+        api_key=YANDEX_API_KEY,
+        base_url="https://ai.api.cloud.yandex.net/v1",
+        project=YANDEX_FOLDER_ID,
+        timeout=3.2,
+        max_retries=0
+    )
 
 # ==========================================
 # PERSONALITY
