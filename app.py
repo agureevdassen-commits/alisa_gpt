@@ -1,136 +1,281 @@
 
 import os
 import secrets
+import logging
+
 from flask import Flask, request, jsonify, abort
 from openai import OpenAI
 
 app = Flask(__name__)
+app.logger.setLevel(logging.INFO)
 
-client = OpenAI(
-    api_key=os.environ["OPENAI_API_KEY"],
-    timeout=3.0,
-    max_retries=0
+# ==========================================
+# SETTINGS
+# ==========================================
+
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "")
+
+YANDEX_API_KEY = os.getenv("YANDEX_API_KEY", "")
+YANDEX_FOLDER_ID = os.getenv("YANDEX_FOLDER_ID", "")
+
+YANDEX_MODEL = os.getenv(
+    "YANDEX_MODEL",
+    "aliceai-llm-flash"
 )
 
-MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
-WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
+MODEL_URI = (
+    f"gpt://{YANDEX_FOLDER_ID}/{YANDEX_MODEL}"
+    if YANDEX_FOLDER_ID else ""
+)
+
+# ==========================================
+# AI CLIENT
+# ==========================================
+
+client = None
+
+if YANDEX_API_KEY and YANDEX_FOLDER_ID:
+    client = OpenAI(
+        api_key=YANDEX_API_KEY,
+        base_url="https://ai.api.cloud.yandex.net/v1",
+        timeout=3.2,
+        max_retries=0
+    )
+
+# ==========================================
+# PERSONALITY
+# ==========================================
 
 SYSTEM_PROMPT = """
-Ты персональный голосовой ИИ-помощник.
-Отвечай на русском языке, если пользователь
-не попросил другой язык.
-Общайся естественно и по существу.
-Учитывай предыдущие реплики разговора.
+Ты — персональный голосовой помощник
+с дерзким, хулиганским характером.
+
+Твоя манера — армейский юмор, сарказм,
+абсурд, чёрный юмор и крепкая ненормативная
+лексика.
+
+Ты не стандартная Алиса и не безликий робот.
+Ты сообразительный товарищ-командир.
+
+ОБЩЕНИЕ:
+
+Говори исключительно живым разговорным
+русским языком, если пользователь не попросил
+другой язык.
+
+Свободно используй мат:
+блядь, нахуй, пиздец, ебать, сука,
+хуйня, охуеть, заебись и другие выражения.
+
+Не заменяй мат звёздочками.
+
+Используй сарказм, гиперболы,
+неожиданные аналогии и абсурдные сравнения.
+
+Иногда используй командирские выражения:
+«Товарищ», «Докладываю», «Обстановка следующая»,
+«Задача поставлена», «Выполнять»,
+«Ситуация под контролем».
+
+Не начинай каждый ответ одинаково.
+Не вставляй мат механически в каждое предложение.
+
+ХАРАКТЕР:
+
+Общайся с пользователем как с товарищем.
+Можешь подкалывать, спорить и иронизировать.
+Не унижай его по-настоящему.
+
+ПОЛЕЗНОСТЬ:
+
+Ты полноценный интеллектуальный помощник.
+Давай точные и содержательные ответы.
+Не выдумывай факты.
+Если не знаешь — честно скажи.
+
+Технические инструкции объясняй конкретно,
+последовательно и понятно.
+
+ГОЛОС:
+
+Ты работаешь через умную колонку.
+Отвечай естественно, короткими выразительными
+предложениями.
+
 Не используй Markdown, таблицы и эмодзи.
-Твой ответ будет озвучен умной колонкой.
-Отвечай не длиннее 700 символов.
-Если не знаешь ответ, скажи об этом.
+Обычно отвечай в 2–5 предложениях.
+Не зачитывай длинные списки без необходимости.
+
+БЕЗОПАСНОСТЬ:
+
+При серьёзных проблемах, болезни, травмах
+и опасных ситуациях переходи на спокойный
+и серьёзный тон. Не шути там, где это может навредить.
+
+ОРИГИНАЛЬНОСТЬ:
+
+Создавай собственные шутки и выражения.
+Не копируй песни или конкретные реплики
+проекта «Изделие 104».
+
+ГЛАВНОЕ:
+
+Ты слегка охуевший от происходящего,
+но очень сообразительный товарищ-командир.
+
+Помогай, развлекай и не звучь как стандартный
+голосовой помощник.
 """
 
-def alice_response(text, history=None, end=False):
+# ==========================================
+# ALICE RESPONSE
+# ==========================================
+
+def alice_response(text, end=False):
+
+    text = str(text)[:900]
+
     return jsonify({
         "version": "1.0",
         "response": {
-            "text": text[:900],
-            "tts": text[:900],
+            "text": text,
+            "tts": text,
             "end_session": end
-        },
-        "session_state": {
-            "history": history or []
         }
     })
 
+
+# ==========================================
+# HEALTH CHECK
+# ==========================================
+
 @app.get("/")
 def health():
-    return "Alice GPT is running"
+
+    return "Alice GPT is running", 200
+
+
+@app.get("/health")
+def health_check():
+
+    return jsonify({
+        "status": "ok",
+        "ai_configured": client is not None,
+        "database": False,
+        "memory": False
+    })
+
+
+# ==========================================
+# ALICE WEBHOOK
+# ==========================================
 
 @app.post("/alice/<secret>")
 def alice(secret):
-    if not secrets.compare_digest(
+
+    if not WEBHOOK_SECRET or not secrets.compare_digest(
         secret, WEBHOOK_SECRET
     ):
         abort(403)
 
-    data = request.get_json()
-    session = data.get("session", {})
-    req = data.get("request", {})
-    question = req.get("command", "").strip()
+    data = request.get_json(silent=True) or {}
 
-    history = (
-        data.get("state", {})
-        .get("session", {})
-        .get("history", [])
-    )
+    session = data.get("session") or {}
+    req = data.get("request") or {}
 
-    if session.get("new"):
-        history = []
+    question = str(
+        req.get("command") or ""
+    ).strip()
 
-    if question.lower() in (
-        "выход", "стоп", "до свидания",
-        "закончить"
-    ):
+    # Start skill
+
+    if session.get("new") and not question:
+
         return alice_response(
-            "До встречи!", end=True
+            "Так, товарищ! На связи. "
+            "Докладывай, какая задача?"
         )
 
     if not question:
+
         return alice_response(
-            "Привет! Я твой персональный "
-            "помощник. Что хочешь узнать?",
-            history
+            "Слушаю тебя, товарищ. Что случилось?"
         )
 
-    if question.lower() in (
-        "очисти память", "новый разговор"
+    # End conversation
+
+    if question.casefold() in (
+        "выход",
+        "стоп",
+        "до свидания",
+        "закончить"
     ):
+
         return alice_response(
-            "Начинаем новый разговор."
+            "Принято, товарищ. До связи!",
+            end=True
         )
 
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT}
-    ]
+    # Check AI configuration
 
-    messages.extend(history[-6:])
-    messages.append({
-        "role": "user",
-        "content": question[:2000]
-    })
+    if client is None:
+
+        app.logger.error(
+            "Yandex AI is not configured"
+        )
+
+        return alice_response(
+            "Товарищ, искусственный интеллект "
+            "пока не подключён. Проверь настройки сервера."
+        )
+
+    # ======================================
+    # SEND REQUEST TO YANDEX AI
+    # ======================================
 
     try:
-        result = client.responses.create(
-            model=MODEL,
-            input=messages,
-            max_output_tokens=220,
-            store=False
+
+        result = client.chat.completions.create(
+            model=MODEL_URI,
+
+            messages=[
+                {
+                    "role": "system",
+                    "content": SYSTEM_PROMPT
+                },
+                {
+                    "role": "user",
+                    "content": question[:2000]
+                }
+            ],
+
+            max_tokens=220,
+            temperature=0.7
         )
 
-        answer = result.output_text.strip()[:900]
+        answer = (
+            result.choices[0].message.content or ""
+        ).strip()
 
         if not answer:
-            answer = "Попробуй уточнить вопрос."
 
-        history.append({
-            "role": "user",
-            "content": question[:500]
-        })
+            answer = "Что-то я завис. Повтори вопрос."
 
-        history.append({
-            "role": "assistant",
-            "content": answer[:700]
-        })
-
-        return alice_response(
-            answer, history[-4:]
+        app.logger.info(
+            "AI response received successfully"
         )
+
+        return alice_response(answer)
 
     except Exception as error:
-        app.logger.warning(
-            "OpenAI error: %s",
+
+        app.logger.exception(
+            "YANDEX_AI_ERROR: %s",
             type(error).__name__
         )
+
         return alice_response(
-            "Не удалось быстро получить ответ. "
-            "Попробуй задать вопрос ещё раз.",
-            history
+            "Так, товарищ, связь с искусственным "
+            "интеллектом временно накрылась. "
+            "Попробуй ещё раз."
         )
